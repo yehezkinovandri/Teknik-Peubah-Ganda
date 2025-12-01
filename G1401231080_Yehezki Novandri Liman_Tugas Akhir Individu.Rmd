@@ -1,0 +1,290 @@
+---
+title: "Tugas Teknik Peubah Ganda - UAS"
+author: "Yehezki Novandri Liman"
+date: "2025-11-30"
+format:
+  html:
+    self-contained: true
+    embed-resources: true
+    toc: true
+    toc-title: "Daftar Isi"
+    toc-depth: 3
+    toc-location: left
+    code-fold: false
+    code-copy: true
+editor:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Memuat Libraries
+
+```{r packages, message=FALSE, warning=FALSE}
+library(cluster)
+library(factoextra)
+library(clusterCrit)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(RColorBrewer)
+library(dbscan)
+library(readxl)
+library(tibble)
+library(stringr)
+```
+
+# Memuat Dataset
+
+```{r}
+df <- read_excel("C:\\Users\\Yehezki\\Downloads\\0_df_long.xlsx")
+head(df)
+```
+
+## Pemfilteran Data
+
+Topik Penelitian: Analisis Komparasi Kinerja K-Medoids dan DBSCAN dalam Segmentasi Provinsi Berdasarkan Risiko Harga Cabai Merah Keriting di Indonesia Tahun 2024
+
+Pemfilteran akan dilakukan agar data yang ditampilkan merupakan data **harga cabai merah keriting** pada **tahun 2024**, sesuai dengan target/sasaran pada analisis gerombol (clustering) ini.
+
+```{r}
+df_cabai <- df %>%
+  filter(Produk == "Cabai Merah Keriting")
+head(df_cabai)
+```
+
+# Penanganan Missing Value
+
+## Pengecekan Jumlah Missing Value
+
+```{r}
+colSums(df_cabai == "NA")
+```
+
+Pada kolom Harga, terdapat sebanyak 578 missing value. Permasalahan missing value ini akan ditangani dengan melakukan imputasi. Imputasi akan dilakukan dengan memasukkan nilai rata-rata harga cabai merah keriting dari kabupaten/kota pada provinsi dan waktu yang sama (bulan dan tahun yang sama). Metode ini bisa disebut sebagai metode imputasi rata-rata (mean imputation)
+
+Pada kolom NamaProv, terdaapat sebanyak 230 missing value. Perlu ditelusuri lebih lanjut provinsi apa saja yang tidak ditulis dan terhitung sebagai NA pada dataset ini.
+
+```{r}
+df_cabai[apply(df_cabai, 1, function(x) any(x == "NA")),]
+```
+
+Setelah eksplorasi lebih lanjut, ternyata kolom "NamaProv" dengan nilai NA seluruhnya termasuk dalam KodeProv = "65". Selain itu, nama Kabupaten/Kota yang tertera, yaitu Kabupaten Bulungan, Malinau, Nunukan, Tana Tidung dan Kota Tarakan termasuk ke dalam Provinsi Kalimantan Utara. Imputasi nama provinsi "Kalimantan Utara" akan dimasukkan terlebih dahulu.
+
+## Imputasi Nama Provinsi
+
+```{r}
+df_cabai$NamaProv[df_cabai$NamaProv == "NA"] <- "Kalimantan Utara"
+head(df_cabai)
+```
+
+## Imputasi Harga Cabai Merah Keriting
+
+Kita perlu mengubah dan memastikan bahwa kolom Harga sudah bertipe numerik. Nilai "NA" yang sebelumnya bertipe char sekarang berubah menjadi nilai NA yang sesungguhnya.
+
+```{r}
+df_cabai$Harga <- as.numeric(df_cabai$Harga)
+```
+
+```{r}
+df_imputasi <- df_cabai %>%
+  select(KabKot, NamaProv, Tahun, Bulan, Harga) %>%
+  group_by(NamaProv, Bulan, Tahun) %>%
+  summarise(
+    rataan_prov = mean(Harga, na.rm = TRUE),.groups = 'drop'
+  )
+
+head(df_imputasi)
+```
+
+```{r}
+df_full <- df_cabai %>%
+  left_join(df_imputasi, by = c("NamaProv","Bulan","Tahun")) %>%
+  mutate(
+    Harga_Imputasi = coalesce(Harga, rataan_prov)
+  )
+
+head(df_full)
+df_full[!complete.cases(df_full), ]
+```
+
+Metode imputasi harga yang telah dilakukan terdapat pada kolom _Harga_Imputasi_. Kolom _Harga_Imputasi_ berisi harga cabai merah keriting yang sama untuk baris data yang tidak mengandung missing value dan berisi harga cabai merah keriting yang diimputasi dari kolom _rataan_prov_ untuk baris data dengan missing_value. Kita akan melihat apakah kolom _Harga_Imputasi_ masih memiliki missing value.
+
+```{r}
+colSums(is.na(df_full))
+```
+
+Tidak lagi terdapat missing value pada kolom _Harga_Imputasi_. Sehingga, missing value harga cabai merah keriting telah ditangani dengan baik.
+
+# Agregasi Data
+
+Agregasi data dilakukan dengan menggabungkan harga cabai merah keriting per kabupaten/kota di suatu provinsi dalam rentang waktu 2022-2025 menjadi satu nilai rata-rata dan deviasi standar yang mewakili rataan dan volatilitas harga cabai merah keriting pada provinsi tersebut.
+
+```{r}
+df_agregasi <- df_full %>%
+  group_by(NamaProv) %>%
+  summarise(
+    rataan = mean(Harga_Imputasi),
+    volatilitas = sd(Harga_Imputasi)
+  ) %>%
+  ungroup()
+
+df_agregasi
+```
+
+Sekarang, telah didapatkan agregasi nilai rataan dan volatilitas harga cabai merah keriting untuk 34 provinsi yang ada di Indonesia. Langkah berikutnya adalah menerapkan K-Medoids Clustering dan DBScan terhadap nilai-nilai ini.
+
+# K-Medoids Clustering
+
+## Normalisasi
+
+```{r}
+data_matriks <- df_agregasi %>%
+  column_to_rownames(var = "NamaProv")
+
+data_scaled <- scale(data_matriks)
+data_scaled
+```
+
+Normalisasi data penting untuk dilakukan sehingga tidak ada nilai yang terlalu mendominasi sehingga mempengaruhi proses pembentukan cluster.
+
+## Proses Clustering
+
+```{r}
+fviz_nbclust(data_scaled, FUN = pam, method = "silhouette", k.max = 10)
+```
+
+Plot berikut digunakan untuk menentukan berapa cluster optimal yang akan digunakan berdasarkan silhouette score, dimana semakin tinggi silhouette score maka semakin baik struktur cluster yang terbentuk. Pada plot ini, terlihat bahwa 10 cluster menghasilkan silhouette score tertinggi. Namun, 10 cluster sendiri agak sulit untuk diinterpretasikan karena terdapat terlalu banyak cluster. 
+
+Pada clustering ini, kita akan mencoba menghasilkan 3 cluster untuk dianalisis dan diinterpretasikan lebih lanjut. Hal ini disebabkan karena 3 cluster merupakan jumlah yang cukup sedikit sehingga mudah untuk diinterpretasikan, terutama melihat nilai silhouette score yang cukup baik (diatas 0.4). Selain itu, kita juga akan membandingkan K-Medoids dengan DBScan yang hanya menghasilkan 2 cluster (normal dan outlier) sehingga perbandingan dengan lebih sedikit cluster akan jauh lebih baik.
+
+```{r}
+K_optimal <- 3
+cluster_kmedoids <- pam(data_scaled, k = K_optimal)
+
+medoids <- df_agregasi[cluster_kmedoids$id.med, ]
+medoids
+```
+
+Sulawesi Tenggara, Bali dan Maluku menjadi pusat (medoids) dari K-Medoids Clustering ini. Terlihat bahwa cluster Sulawesi Tenggara memiliki rataan dan volatilitas harga cabai yang sedang / menengah, diikuti cluster Bali dengan rataan dan volatilitas harga cabai yang paling rendah. Sedangkan, cluster Maluku disini berperan sebagai cluster dengan rataan dan volatilitas harga cabai tertinggi.
+
+## Visualisasi Clustering
+
+```{r}
+fviz_cluster(cluster_kmedoids, 
+             data = data_scaled, 
+             ellipse.type = "norm",
+             geom = "point", 
+             main = paste("K-Medoids Clustering Harga Cabai (K=", K_optimal, ")"))
+```
+
+Berdasarkan visualisasi tersebut, jelas terlihat bahwa cluster 1 dan 2 merupakan cluster mayoritas (banyak provinsi yang berkumpul pada cluster tersebut) dimana cluster 1 memiliki nilai rataan dan volatilitas yang lebih tinggi dibandingkan cluster 2. Sedangkan cluster 3 berperan sebagai cluster outlier, dimana terdapat 3 provinsi pada cluster ini yang memiliki nilai rataan dan volatilitas harga cabai yang paling tinggi dibandingkan provinsi lainnya.
+
+## Profil Cluster
+
+```{r}
+df_kmedoids_result <- df_agregasi %>%
+  mutate(Cluster_KMedoids = cluster_kmedoids$clustering)
+
+cluster_profile <- df_kmedoids_result %>%
+  group_by(Cluster_KMedoids) %>%
+  summarise(
+    Rata2_Harga = mean(rataan),
+    Rata2_Volatilitas = mean(volatilitas)
+  )
+
+cluster_profile
+```
+
+Hasil profil cluster menunjukkan hasil yang sama dengan visualisasi cluster dan medoids diatas. Selanjutnya, kita akan melihat provinsi-provinsi tersebut tergolong ke dalam cluster apa.
+
+```{r}
+output_daftar_cluster <- df_kmedoids_result %>%
+  group_by(Cluster_KMedoids) %>%
+  summarise(
+    Daftar_Provinsi = str_c(sort(NamaProv), collapse = ", ")
+  ) %>%
+  ungroup()
+
+for (i in 1:nrow(output_daftar_cluster)) {
+  cluster_id <- output_daftar_cluster$Cluster_KMedoids[i]
+  daftar_prov <- output_daftar_cluster$Daftar_Provinsi[i]
+  cat(sprintf("Cluster %d: %s\n", cluster_id, daftar_prov))
+}
+```
+
+Cluster 1 dengan nilai rataan dan volatilitas harga cabai merah keriting menengah menunjukkan bahwa provinsi-provinsi ini memiliki pasar cabai yang stabil, ditandai dengan fluktuasi harga yang paling rendah dan harga dasar yang tidak terlalu rendah, sehingga dapat dikatakan mendekati rata-rata harga cabai merah keriting nasional.
+
+Cluster 2 dapat dikatakan sebagai pusat produksi atau pemasok cabai merah keriting. Hal ini disebabkan karena provinsi yang masuk ke dalam cluster ini memiliki harga rataan cabai merah keriting yang paling rendah dengan fluktuasi atau perubahan harga yang tidak ekstrem. Produksi yang efisien inilah yang menjadikan provinsi-provinsi ini memiliki pasar cabai yang paling stabil dan terjangkau, terutama ketika diketahui bahwa mayoritas Pulau Jawa dan Pulau Sulawesi yang memang dikenal sebagai sentra produksi masuk ke dalam cluster ini.
+
+Cluster 3 mencerminkan pasar cabai yang paling tidak stabil dan paling mahal. Tingginya harga rata-rata dan volatilitas yang tinggi dapat disebabkan oleh kurangnya distribusi dan keterbatasn akses terhadap cabai merah keriting segar, biaya logistik yang besar, lokasi geografis yang terpencil, atau ketergantungan impor yang besar. Cluster ini perlu diberi perhatian lebih terutama dalam stabilisasi pasokan dan harga cabai merah keriting.
+
+# DBSCAN
+
+DBSCAN adalah singkatan dari Density-Based Spatial Clustering of Applications with Noise, sebuah algoritma clustering berbasis kepadatan yang mengelompokkan titik data yang berdekatan dalam wilayah padat dan mengidentifikasi titik data yang dianggap sebagai noise atau outlier. DBSCan tidak memerlukan jumlah cluster yang harus ditentukan di awal dan mampu menemukan cluster dengan bentuk yang tidak beraturan.
+
+## Menentukan Parameter Optimal
+
+Minimum Points (MinPts) adalah jumlah minimum tetangga yang harus dimiliki oleh sebuah titik sehingga dapat dianggap sebagai bagian dari cluster yang padat. Biasanya banyaknya MinPts ditentukan dari **banyaknya dimensi data x 2**. Dimensi data pada analisis ini adalah rataan dan volatilitas, sehingga MinPts yang terbentuk minimal 4.
+
+Sementara, nilai $\epsilon$\ adalah jarak maksimum antara 2 titik agar dianggap bertetangga. Penentuan nilai $\epsilon$\ ditentukan dengan plot k-distance.
+
+```{r}
+min_pts <- 4
+
+dbscan::kNNdistplot(data_scaled, k = min_pts)
+```
+
+Pada plot k-distance, ditemukan bahwa titik elbow ditemukan kira-kira pada epsilon sebesar 1.25. Dimana setelah 1.25, terjadi peningkatan yang signifikan.
+
+## Proses Clustering
+
+```{r}
+eps_optimal <- 1.25
+
+cluster_dbscan <- dbscan(data_scaled, eps = eps_optimal, minPts = min_pts)
+df_dbscan_result <- df_agregasi %>%
+  mutate(Cluster_DBSCAN = cluster_dbscan$cluster) %>%
+  select(NamaProv, Cluster_DBSCAN) %>%
+  arrange(Cluster_DBSCAN, NamaProv)
+```
+
+## Hasil Clustering
+
+```{r}
+provinsi_outlier <- df_dbscan_result %>% 
+  filter(Cluster_DBSCAN == 0)
+
+provinsi_outlier
+```
+
+```{r}
+provinsi_cluster <- df_dbscan_result %>% 
+  filter(Cluster_DBSCAN != 0)
+
+provinsi_cluster
+```
+
+## Visualiasi Clustering
+
+```{r}
+fviz_cluster(cluster_dbscan, 
+             data = data_scaled, 
+             stand = FALSE, 
+             geom = "point",
+             main = "DBSCAN Harga Cabai")
+```
+
+Hasil DBSCAN menunjukkan bahwa mayoritas provinsi dikelompokkan menjadi satu cluster padat tunggal (Cluster 1), yang secara efektif menggabungkan Klaster 1 dan Klaster 2 dari analisis K-Medoids sebelumnya. Ini menyiratkan bahwa perbedaan antara pasar cabai yang stabil dan murah (K-Medoids Cluster 2) dengan pasar yang moderat (K-Medoids Cluster 1) tidak signifikan dalam hal kepadatan data, sehingga DBSCAN menganggapnya sebagai satu kesatuan pasar yang terhubung. 
+
+Sebaliknya, tiga titik data yang memiliki rataan dan volatilitas sangat tinggi (yang sebelumnya merupakan K-Medoids Cluster 3) diidentifikasi secara tegas oleh DBSCAN sebagai Outlier (Noise), menegaskan bahwa kelompok pasar ini adalah anomali yang sangat terisolasi dan jauh dari mayoritas kondisi pasar cabai di Indonesia.
+
+# Kesimpulan
+
+Analisis harga cabai menggunakan metode K-Medoids (dengan tiga kelompok) mengungkapkan adanya tiga tipe pasar yang berbeda di Indonesia: kelompok pasar yang stabil dan murah (terutama sentra produksi di Jawa dan Sulawesi), kelompok pasar moderat (harga dan fluktuasi sedang, mencakup banyak provinsi di Sumatera dan Kalimantan), dan kelompok pasar ekstrem (harga dan fluktuasi sangat tinggi, mencakup Maluku dan Papua Barat). Pembagian tiga kelompok ini memberikan pemahaman awal tentang bagaimana kondisi pasar cabai bervariasi dari satu daerah ke daerah lain, berdasarkan perbandingan rata-rata harga dan tingkat ketidakstabilannya (volatilitas).
+
+Namun, ketika data yang sama dianalisis menggunakan DBSCAN, yang fokus pada kepadatan, muncul perspektif yang lebih mendalam. Hasil DBSCAN menunjukkan bahwa kelompok pasar yang "stabil dan murah" dan kelompok "moderat" sebenarnya saling terhubung erat dan merupakan bagian dari satu klaster besar yang padat. Ini menunjukkan bahwa mayoritas provinsi memiliki karakteristik pasar yang seragam dan hanya berbeda tipis. Yang paling menonjol adalah temuan bahwa kelompok pasar yang "ekstrem" (Maluku, Papua Barat, Kepulauan Riau) secara statistik diidentifikasi sebagai Outlier atau anomali; mereka begitu berbeda dan terisolasi dari kelompok besar lainnya. Dengan demikian, DBSCAN memvalidasi bahwa fokus kebijakan harus diarahkan secara spesifik pada tiga provinsi ekstrem tersebut, karena tantangan harga dan volatilitas di sana jauh lebih parah dan terpisah dari masalah pasar pada umumnya.
